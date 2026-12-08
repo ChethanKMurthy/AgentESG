@@ -65,3 +65,24 @@ class RAGStats(BaseModel):
     chunks: Optional[int] = None
     embedding_model: Optional[str] = None
     dim: Optional[int] = None
+
+
+class AgentToolCall(BaseModel):
+    tool_name: str
+    tool_input: dict
+    result_preview: str
+
+
+class CopilotAgentRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    company_id: Optional[int] = None
+    max_turns: int = Field(default=6, ge=1, le=10)
+
+
+class CopilotAgentResponse(BaseModel):
+    answer: str
+    tool_calls: List[AgentToolCall] = []
+    request_id: Optional[str] = None
+    model: Optional[str] = None
+    turns: int = 0
+    company_id: Optional[int] = None

@@ -1,6 +1,6 @@
 # AgentESG
 
-> An end-to-end ESG / CSRD compliance platform — multi-agent backend, hybrid RAG, data-driven rules, peer benchmarking, an explainable roadmap generator, and a full audit trail. Built solo, containerized end-to-end, runs anywhere Docker runs.
+> An end-to-end ESG / CSRD compliance platform — a five-stage AI pipeline with a Claude-powered extractor and tool-using copilot, hybrid RAG, data-driven rules, peer benchmarking, an explainable roadmap generator, and a full audit trail. Built solo, containerized end-to-end, runs anywhere Docker runs.
 
 **🌐 Live demo:** `https://agentesg-chethan.vercel.app` *(replace with your URL once deployed — see [DEPLOY.md](DEPLOY.md))* · **Backend:** Hugging Face Space · **API docs:** `<demo-url>/api/docs`
 
@@ -56,7 +56,7 @@ flowchart TB
     end
 
     subgraph Services["Domain services"]
-        ORCH["Orchestrator<br/>(5 agents on a shared AgentContext)"]
+        ORCH["Orchestrator<br/>(5-stage pipeline on a shared AgentContext)"]
         RULES["Rule Engine<br/>(CSRD rules as data)"]
         BENCH["BenchmarkService<br/>(percentile + pillar scoring)"]
         ROADMAP["Roadmap Generator<br/>(gap analysis + LLM narrative)"]
@@ -166,11 +166,11 @@ flowchart LR
 
 ---
 
-## Why multi-agent (and why each agent does *only one thing*)
+## The five-stage pipeline (and why each stage does *only one thing*)
 
-A lot of "multi-agent" projects you see online are five LLMs in a trenchcoat shouting at each other. I deliberately didn't do that. Here, "agents" is a code-organization pattern, not an LLM pattern.
+A lot of "multi-agent" projects you see online are five LLMs in a trenchcoat shouting at each other. I deliberately didn't do that. The analysis pipeline is a five-stage sequential pipeline — the orchestrator runs each stage in a fixed order on a shared `AgentContext` dataclass. This is a code-organization pattern, not an autonomous agent swarm; no model decides what happens next during analysis.
 
-Five agents, one shared `AgentContext` dataclass:
+Five stages, one shared `AgentContext` dataclass:
 
 | Agent | Responsibility | Touches LLM? |
 |---|---|---|
@@ -182,12 +182,14 @@ Five agents, one shared `AgentContext` dataclass:
 
 Rules:
 
-1. Agents only mutate `AgentContext`. They never call each other directly.
+1. Stages only mutate `AgentContext`. They never call each other directly.
 2. Order is fixed and known at compile time.
-3. If an upstream agent fails (e.g., DataAgent can't find the company), the orchestrator short-circuits straight to AuditAgent so the failure is still logged.
-4. Each agent's `run()` is wrapped to time the call, capture exceptions, and append a structured `trace` entry — so the response payload includes a complete observability dump, not just the result.
+3. If an upstream stage fails (e.g., DataAgent can't find the company), the orchestrator short-circuits straight to AuditAgent so the failure is still logged.
+4. Each stage's `run()` is wrapped to time the call, capture exceptions, and append a structured `trace` entry — so the response payload includes a complete observability dump, not just the result.
 
-This buys two things that mattered to me: (a) any agent can be tested in isolation by handing it a fake context, and (b) adding a new stage (say, a fairness-scoring agent) is one file plus one line in the orchestrator.
+This buys two things that mattered to me: (a) any stage can be tested in isolation by handing it a fake context, and (b) adding a new stage (say, a fairness-scoring stage) is one file plus one line in the orchestrator.
+
+**The copilot, however, IS a real tool-using agent.** The Verdant copilot (`/api/copilot/agent`) uses Claude's native tool-use capability to decide which backend engines to call for each question. It has access to the rule engine, peer benchmarking, RAG retrieval, and the roadmap generator as tools — Claude decides the tool-calling plan based on the user's question. "How do we compare with sector peers on Scope 3?" triggers benchmarking; "What does ESRS E1 require?" triggers retrieval; "Give me a full compliance assessment" may call all four. Every tool call is logged to the audit table.
 
 ---
 
@@ -318,6 +320,7 @@ curl -sS -X POST http://127.0.0.1:5173/api/copilot/ingest -H 'Content-Type: appl
 | POST | `/api/analysis/roadmap` | Gap-driven roadmap with LLM narratives |
 | POST | `/api/copilot/query` | Verdant chat (blocking) |
 | POST | `/api/copilot/stream` | Verdant chat (SSE token stream) |
+| POST | `/api/copilot/agent` | Verdant tool-using agent (Claude decides which engines to call) |
 | POST | `/api/copilot/brief` | Strict-JSON briefing card |
 | GET | `/api/copilot/stats` | RAG index meta + ready flag |
 | POST | `/api/copilot/ingest` | Re-index the regulatory corpus |
@@ -372,7 +375,7 @@ AgentESG/
 I'm putting this section here on purpose. If you're skimming as a recruiter — this is the honest list of things I didn't know on day one.
 
 - **Cross-cutting concerns belong in middleware *and* in domain primitives.** Audit at the HTTP layer catches every request including 4xx/5xx that never reach the orchestrator. Audit inside the orchestrator catches per-agent timing and errors that don't bubble to HTTP. Both layers, same `request_id`, joined in SQL — that's how you get a real trace.
-- **"Multi-agent" is a coupling pattern, not a magic word.** The win came from each agent owning *one* concern, never calling another, and only talking via a shared context. Once that rule was in place, swapping agents and unit-testing them became trivial.
+- **Pipeline stages and tool-using agents are different things, and both are useful.** The analysis pipeline's win came from each stage owning *one* concern, never calling another, and only talking via a shared context — easy to test and extend. The copilot's win came from giving Claude real tools over those same engines, so the model decides the plan for each question. Calling both "agents" is confusing; I stopped doing that.
 - **Rule engines should be data.** When the regulator updates ESRS E1 next year, I want to edit a list, not a function body. Lambdas + severity fields + citations as data made the rule engine literally reload-friendly.
 - **Score normalization is where naive RAG fusion goes to die.** RRF dodges the entire problem by working on rank, not score. I'll never go back to weighted-sum fusion for heterogeneous retrievers.
 - **MMR rerank is underrated.** The retrieval recall delta from MMR was small. The *prompt quality* delta was huge — fewer near-duplicate chunks means the LLM has more signal per token of context.

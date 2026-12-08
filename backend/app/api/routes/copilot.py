@@ -24,9 +24,13 @@ from app.models.audit import AuditLog
 from app.models.company import Company
 from app.models.esg_metrics import ESGMetric
 from app.rag import get_rag_service
+from app.api.routes.copilot_tools import TOOL_DEFINITIONS, execute_tool
 from app.schemas.copilot import (
+    AgentToolCall,
     BriefingFinding,
     Citation,
+    CopilotAgentRequest,
+    CopilotAgentResponse,
     CopilotBriefResponse,
     CopilotQueryRequest,
     CopilotQueryResponse,
@@ -203,6 +207,144 @@ async def stream(
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },
+    )
+
+
+AGENT_SYSTEM_PROMPT = """You are Codename: Verdant ("V") — the institutional-grade ESG analyst agent for the esg.intel platform.
+
+You have access to tools that query the platform's backend engines. Use them to ground your answers in real data.
+
+Available tools:
+- evaluate_rules: Run CSRD/ESRS compliance rules against a company's metrics.
+- benchmark_peers: Compare a company's ESG metrics against sector peers.
+- retrieve_context: Search the regulatory corpus for standards, requirements, guidelines.
+- generate_roadmap: Build a prioritized remediation plan based on gaps.
+
+Guidelines:
+- Always use tools to get data before answering. Never fabricate numbers.
+- Cite tool results in your answer. For retrieved regulatory text, use [n] inline tags.
+- Be terse, precise, quantitative. Prefer tables and bullet lists.
+- If the user mentions a company by ID, use that ID with the tools.
+- If the user asks a general regulatory question, use retrieve_context.
+- You may call multiple tools in sequence to build a complete answer.
+"""
+
+
+@router.post("/agent", response_model=CopilotAgentResponse)
+async def agent(
+    payload: CopilotAgentRequest,
+    request: Request,
+    db: AsyncSession = Depends(db_session),
+) -> CopilotAgentResponse:
+    llm = get_llm_client()
+    if not llm.enabled:
+        return CopilotAgentResponse(
+            answer="LLM disabled (no ANTHROPIC_API_KEY). The agent endpoint requires tool use.",
+            request_id=getattr(request.state, "request_id", None),
+        )
+
+    company_block = await _load_company_block(db, payload.company_id)
+    user_content = payload.query
+    if company_block:
+        user_content = f"{company_block}\n\n{user_content}"
+
+    messages = [{"role": "user", "content": user_content}]
+    tool_call_log: list[AgentToolCall] = []
+    request_id = getattr(request.state, "request_id", None)
+    turns = 0
+
+    for _ in range(payload.max_turns):
+        turns += 1
+        response = await llm.complete_with_tools(
+            system=AGENT_SYSTEM_PROMPT,
+            messages=messages,
+            tools=TOOL_DEFINITIONS,
+            max_tokens=2048,
+        )
+        if response is None:
+            break
+
+        if response.stop_reason == "end_turn":
+            text_parts = [b.text for b in response.content if getattr(b, "type", "") == "text"]
+            final_answer = "".join(text_parts).strip()
+
+            try:
+                db.add(
+                    AuditLog(
+                        request_id=request_id or "",
+                        method=request.method,
+                        path=request.url.path,
+                        status_code=200,
+                        event_type="copilot_agent",
+                        user_id=request.headers.get("x-user-id"),
+                        client_ip=request.client.host if request.client else None,
+                        user_agent=request.headers.get("user-agent"),
+                        payload={
+                            "query": payload.query,
+                            "company_id": payload.company_id,
+                            "model": llm.model,
+                            "turns": turns,
+                            "tool_calls": [
+                                {"tool": tc.tool_name, "input": tc.tool_input}
+                                for tc in tool_call_log
+                            ],
+                        },
+                    )
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+
+            return CopilotAgentResponse(
+                answer=final_answer,
+                tool_calls=tool_call_log,
+                request_id=request_id,
+                model=llm.model,
+                turns=turns,
+                company_id=payload.company_id,
+            )
+
+        if response.stop_reason == "tool_use":
+            messages.append({"role": "assistant", "content": response.content})
+
+            tool_results = []
+            for block in response.content:
+                if getattr(block, "type", "") != "tool_use":
+                    continue
+                result_str = await execute_tool(block.name, block.input, db)
+                tool_call_log.append(
+                    AgentToolCall(
+                        tool_name=block.name,
+                        tool_input=block.input,
+                        result_preview=result_str[:500],
+                    )
+                )
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result_str,
+                })
+
+            messages.append({"role": "user", "content": tool_results})
+            continue
+
+        text_parts = [b.text for b in response.content if getattr(b, "type", "") == "text"]
+        return CopilotAgentResponse(
+            answer="".join(text_parts).strip() or "Agent stopped unexpectedly.",
+            tool_calls=tool_call_log,
+            request_id=request_id,
+            model=llm.model,
+            turns=turns,
+            company_id=payload.company_id,
+        )
+
+    return CopilotAgentResponse(
+        answer="Agent reached maximum turns without a final answer.",
+        tool_calls=tool_call_log,
+        request_id=request_id,
+        model=llm.model,
+        turns=turns,
+        company_id=payload.company_id,
     )
 
 

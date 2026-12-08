@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from threading import Lock
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -61,6 +61,32 @@ class AnthropicClient:
         async with self.client.messages.stream(**kwargs) as s:
             async for chunk in s.text_stream:
                 yield chunk
+
+    async def complete_with_tools(
+        self,
+        system: str,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> Any:
+        if not self.enabled or self.client is None:
+            logger.warning("llm_disabled_returning_stub")
+            return None
+        try:
+            kwargs = {
+                "model": self.model,
+                "max_tokens": self._resolve_max_tokens(max_tokens),
+                "system": system,
+                "messages": messages,
+                "tools": tools,
+            }
+            if temperature is not None:
+                kwargs["temperature"] = temperature
+            return await self.client.messages.create(**kwargs)
+        except Exception as exc:
+            logger.error("llm_tool_call_failed", error=str(exc))
+            raise
 
     async def complete(
         self,
